@@ -21,14 +21,19 @@ class PolymarketRestClient:
             params = {"active": str(active).lower(), "closed": str(closed).lower()}
             response = await self.client.get(f"{self.base_url}/markets", params=params)
             response.raise_for_status()
-            return response.json()
+            data = response.json()
+            if isinstance(data, dict) and "data" in data:
+                return data["data"]
+            return data
         except Exception as e:
             logger.error("markets_fetch_failed", error=str(e))
             raise
 
-    async def get_orderbook(self, market_id: str) -> dict[str, Any]:
+    async def get_orderbook(self, token_id: str) -> dict[str, Any]:
         try:
-            response = await self.client.get(f"{self.base_url}/book", params={"market": market_id})
+            response = await self.client.get(
+                f"{self.base_url}/book", params={"token_id": token_id}
+            )
             response.raise_for_status()
             return response.json()
         except Exception as e:

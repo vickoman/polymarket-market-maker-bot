@@ -52,23 +52,35 @@ class RiskManager:
             return False
         return True
 
-    def check_inventory_skew(self) -> bool:
+    def check_inventory_skew(self, side: str) -> bool:
         skew = self.inventory_manager.inventory.get_skew()
-        if skew > self.settings.inventory_skew_limit:
-            logger.warning("inventory_skew_exceeded", skew=skew, limit=self.settings.inventory_skew_limit)
-            return False
-        return True
+        if skew <= self.settings.inventory_skew_limit:
+            return True
+
+        net_exp = self.inventory_manager.inventory.net_exposure_usd
+
+        # Allow orders that REDUCE the skew (rebalancing)
+        if net_exp > 0 and side == "SELL":
+            logger.info("skew_high_allowing_rebalance", skew=skew, side=side, direction="reducing_yes")
+            return True
+        if net_exp < 0 and side == "BUY":
+            logger.info("skew_high_allowing_rebalance", skew=skew, side=side, direction="reducing_no")
+            return True
+
+        # Block orders that would increase the skew
+        logger.warning("inventory_skew_exceeded", skew=skew, limit=self.settings.inventory_skew_limit, side=side)
+        return False
 
     def validate_order(self, side: str, size_usd: float) -> tuple[bool, str]:
         if not self.check_position_size(size_usd):
             return (False, "Position size exceeds limit")
-        
+
         if not self.check_exposure_limits(size_usd, side):
             return (False, "Exposure limit exceeded")
-        
-        if not self.check_inventory_skew():
+
+        if not self.check_inventory_skew(side):
             return (False, "Inventory skew too high")
-        
+
         return (True, "OK")
 
     def should_stop_trading(self) -> bool:

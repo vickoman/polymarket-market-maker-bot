@@ -14,13 +14,27 @@ logger = structlog.get_logger(__name__)
 
 
 class OrderExecutor:
-    def __init__(self, settings: Settings, order_signer: OrderSigner):
+    def __init__(
+        self,
+        settings: Settings,
+        order_signer: OrderSigner | None = None,
+        paper_tracker: Any | None = None,
+        paper_book: Any | None = None,
+    ):
         self.settings = settings
         self.order_signer = order_signer
+        self.paper_tracker = paper_tracker
+        self.paper_book = paper_book
         self.client = httpx.AsyncClient(timeout=30.0)
         self.pending_cancellations: set[str] = set()
 
-    async def place_order(self, order: dict[str, Any]) -> dict[str, Any]:
+    async def place_order(self, order: dict[str, Any], outcome: str = "") -> dict[str, Any]:
+        if self.paper_tracker is not None:
+            order_id = self.paper_tracker.record_order(order, outcome)
+            if self.paper_book is not None:
+                self.paper_book.add_order(order_id, order, outcome)
+            return {"id": order_id, "status": "OPEN", "paper": True}
+
         try:
             timestamp = int(time.time() * 1000)
             order["time"] = timestamp
@@ -45,6 +59,12 @@ class OrderExecutor:
             raise
 
     async def cancel_order(self, order_id: str) -> bool:
+        if self.paper_tracker is not None:
+            self.paper_tracker.mark_cancelled(order_id)
+            if self.paper_book is not None:
+                self.paper_book.remove_order(order_id)
+            return True
+
         try:
             if self.settings.batch_cancellations and order_id in self.pending_cancellations:
                 return True
@@ -63,6 +83,12 @@ class OrderExecutor:
             return False
 
     async def cancel_all_orders(self, market_id: str) -> int:
+        if self.paper_tracker is not None:
+            cancelled = self.paper_tracker.cancel_all(market_id)
+            if self.paper_book is not None:
+                self.paper_book.remove_all(market_id)
+            return cancelled
+
         try:
             response = await self.client.delete(
                 f"{self.settings.polymarket_api_url}/orders",
@@ -79,6 +105,13 @@ class OrderExecutor:
             return 0
 
     async def batch_cancel_orders(self, order_ids: list[str]) -> int:
+        if self.paper_tracker is not None:
+            for order_id in order_ids:
+                self.paper_tracker.mark_cancelled(order_id)
+                if self.paper_book is not None:
+                    self.paper_book.remove_order(order_id)
+            return len(order_ids)
+
         if not self.settings.batch_cancellations:
             cancelled = 0
             for order_id in order_ids:

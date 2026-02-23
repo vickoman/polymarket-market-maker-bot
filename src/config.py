@@ -17,12 +17,19 @@ class Settings(BaseSettings):
         default="https://clob.polymarket.com", description="Polymarket CLOB API base URL"
     )
     polymarket_ws_url: str = Field(
-        default="wss://clob-ws.polymarket.com", description="Polymarket WebSocket URL"
+        default="wss://ws-subscriptions-clob.polymarket.com/ws/market",
+        description="Polymarket WebSocket URL",
     )
     
-    # Authentication
-    private_key: str = Field(description="Ethereum private key for signing orders")
-    public_address: str = Field(description="Ethereum public address")
+    # Authentication (optional in paper trading mode)
+    private_key: str = Field(
+        default="0x" + "0" * 64,
+        description="Ethereum private key for signing orders",
+    )
+    public_address: str = Field(
+        default="0x" + "0" * 40,
+        description="Ethereum public address",
+    )
     
     # Market configuration
     market_id: str = Field(description="Polymarket market ID to trade")
@@ -33,16 +40,16 @@ class Settings(BaseSettings):
     discovery_window_minutes: int = Field(default=15, description="Market discovery window (15m or 60m)")
     
     # Quoting parameters
-    default_size: float = Field(default=100.0, description="Default order size in USD")
-    min_spread_bps: int = Field(default=10, description="Minimum spread in basis points")
+    default_size: float = Field(default=20.0, description="Default order size in USD")
+    min_spread_bps: int = Field(default=200, description="Minimum spread in basis points")
     quote_step_bps: int = Field(default=5, description="Quote stepping in basis points")
     oversize_threshold: float = Field(default=1.5, description="Oversize multiplier threshold")
-    
+
     # Inventory management
-    max_exposure_usd: float = Field(default=10000.0, description="Maximum net exposure in USD")
-    min_exposure_usd: float = Field(default=-10000.0, description="Minimum net exposure in USD")
+    max_exposure_usd: float = Field(default=500.0, description="Maximum net exposure in USD")
+    min_exposure_usd: float = Field(default=-500.0, description="Minimum net exposure in USD")
     target_inventory_balance: float = Field(default=0.0, description="Target inventory balance")
-    inventory_skew_limit: float = Field(default=0.3, description="Maximum inventory skew (0-1)")
+    inventory_skew_limit: float = Field(default=0.20, description="Maximum inventory skew (0-1)")
     
     # Cancel/replace logic
     cancel_replace_interval_ms: int = Field(default=500, description="Cancel/replace cycle interval (ms)")
@@ -50,8 +57,8 @@ class Settings(BaseSettings):
     batch_cancellations: bool = Field(default=True, description="Batch cancellation requests")
     
     # Risk management
-    max_position_size_usd: float = Field(default=5000.0, description="Maximum single position size")
-    stop_loss_pct: float = Field(default=10.0, description="Stop loss percentage")
+    max_position_size_usd: float = Field(default=200.0, description="Maximum single position size")
+    stop_loss_pct: float = Field(default=5.0, description="Stop loss percentage")
     
     # Auto-redeem
     auto_redeem_enabled: bool = Field(default=True, description="Enable auto-redeem")
@@ -65,9 +72,17 @@ class Settings(BaseSettings):
     auto_close_enabled: bool = Field(default=False, description="Enable auto-close logic")
     close_spread_threshold_bps: int = Field(default=50, description="Minimum spread to close position (bps)")
     
+    # Paper trading
+    paper_trading: bool = Field(
+        default=False, description="Enable paper trading mode (no real orders)"
+    )
+    paper_trading_db_path: str = Field(
+        default="paper_trades.db", description="SQLite database path"
+    )
+
     # Performance tuning
-    quote_refresh_rate_ms: int = Field(default=1000, description="Quote refresh rate in milliseconds")
-    order_lifetime_ms: int = Field(default=3000, description="Order lifetime before refresh (ms)")
+    quote_refresh_rate_ms: int = Field(default=2000, description="Quote refresh rate in milliseconds")
+    order_lifetime_ms: int = Field(default=5000, description="Order lifetime before refresh (ms)")
     
     # Metrics and logging
     metrics_host: str = "0.0.0.0"
