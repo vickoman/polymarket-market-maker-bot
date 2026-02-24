@@ -165,28 +165,36 @@ class MarketMakerBot:
             self._orderbook_refresh_counter = 0
 
         orderbook = self.current_orderbook
-        
+
         best_bid = float(orderbook.get("best_bid", 0))
         best_ask = float(orderbook.get("best_ask", 1))
-        
+
         if best_bid <= 0 or best_ask >= 1:
             logger.warning("invalid_orderbook", best_bid=best_bid, best_ask=best_ask)
             return
-        
+
         yes_token_id = market_info.get("yes_token_id", "")
         no_token_id = market_info.get("no_token_id", "")
-        
+
         yes_quote, no_quote = self.quote_engine.generate_quotes(
             self.settings.market_id, best_bid, best_ask, yes_token_id, no_token_id
         )
-        
+
         await self._cancel_stale_orders()
-        
+
         if yes_quote:
             await self._place_quote(yes_quote, "YES")
-        
+
         if no_quote:
             await self._place_quote(no_quote, "NO")
+
+        # Generate unwind SELL quotes to reduce inventory skew
+        unwind_quotes = self.quote_engine.generate_unwind_quotes(
+            self.settings.market_id, best_bid, best_ask, yes_token_id, no_token_id
+        )
+        for uq in unwind_quotes:
+            outcome = "YES" if uq.token_id == yes_token_id else "NO"
+            await self._place_quote(uq, outcome)
 
     async def _cancel_stale_orders(self):
         if self.settings.paper_trading:
@@ -228,7 +236,9 @@ class MarketMakerBot:
             logger.error("stale_order_cancellation_failed", error=str(e))
 
     async def _place_quote(self, quote: Any, outcome: str):
-        is_valid, reason = self.risk_manager.validate_order(quote.side, quote.size * quote.price)
+        is_valid, reason = self.risk_manager.validate_order(
+            quote.side, quote.size * quote.price, outcome=outcome, size_tokens=quote.size
+        )
 
         if not is_valid:
             logger.warning("quote_rejected", reason=reason, outcome=outcome)
@@ -243,7 +253,7 @@ class MarketMakerBot:
                 "token_id": quote.token_id,
                 "_created_ms": time.time() * 1000,
             }
-            
+
             result = await self.order_executor.place_order(order, outcome=outcome)
             logger.info(
                 "quote_placed",
@@ -300,9 +310,9 @@ class MarketMakerBot:
 
     async def run(self):
         self.running = True
-        
+
         logger.info("market_maker_starting", market_id=self.settings.market_id)
-        
+
         market_info = await self.discover_market()
         if not market_info:
             logger.error("market_not_available")
@@ -311,10 +321,12 @@ class MarketMakerBot:
         self.market_info = market_info
         # Store token_ids for WS message matching
         self._asset_ids = {
-            tid for tid in [
+            tid
+            for tid in [
                 market_info.get("yes_token_id"),
                 market_info.get("no_token_id"),
-            ] if tid
+            ]
+            if tid
         }
         await self.update_orderbook()
 
@@ -333,7 +345,7 @@ class MarketMakerBot:
             # Register WS handlers after connect
             self.ws_client.register_handler("price_change", self._handle_orderbook_update)
             self.ws_client.register_handler("book_snapshot", self._handle_orderbook_update)
-        
+
         self._tasks = [
             asyncio.create_task(self.run_cancel_replace_cycle(market_info)),
             asyncio.create_task(self.run_auto_redeem()),
@@ -360,8 +372,9 @@ class MarketMakerBot:
         self.running = False
         await self.order_executor.cancel_all_orders(self.settings.market_id)
         if self.paper_tracker:
-            self.paper_tracker.print_report("session")
-            self.paper_tracker.log_report("session")
+            current_yes_price = float(self.current_orderbook.get("best_bid", 0))
+            self.paper_tracker.print_report("session", current_yes_price=current_yes_price)
+            self.paper_tracker.log_report("session", current_yes_price=current_yes_price)
             self.paper_tracker.close()
         if self.paper_book:
             self.paper_book.close()
@@ -407,4 +420,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

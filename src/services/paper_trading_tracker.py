@@ -38,6 +38,8 @@ class TradingReport:
     total_cancels: int
     fill_rate_pct: float
     realized_pnl: float
+    unrealized_pnl: float
+    total_pnl: float
     avg_spread_captured_bps: float
     max_exposure_usd: float
     avg_exposure_usd: float
@@ -61,7 +63,8 @@ class PaperTradingTracker:
         )
 
     def _create_tables(self):
-        self.conn.executescript("""
+        self.conn.executescript(
+            """
             CREATE TABLE IF NOT EXISTS paper_orders (
                 id          TEXT PRIMARY KEY,
                 market_id   TEXT NOT NULL,
@@ -87,7 +90,8 @@ class PaperTradingTracker:
                 total_cancels INTEGER DEFAULT 0,
                 realized_pnl REAL DEFAULT 0.0
             );
-        """)
+        """
+        )
         self.conn.commit()
 
     def _start_session(self) -> str:
@@ -205,58 +209,189 @@ class PaperTradingTracker:
             for r in rows
         ]
 
+    def compute_unrealized_pnl(
+        self, current_yes_price: float, session_filter: str = "", params: tuple = ()
+    ) -> float:
+        """Compute unrealized P&L on truly unmatched inventory.
+
+        Steps:
+        1. Remove SELL fills from BUY queue (FIFO per side) — those are realized via unwind
+        2. Remove YES/NO spread pairs from remaining — those are realized via spread farming
+        3. Mark remaining unmatched inventory to market
+
+        This ensures no double-counting with the realized P&L from _compute_pnl.
+        """
+        if not session_filter:
+            session_filter = "session_id = ?"
+            params = (self.session_id,)
+
+        yes_buys = self.conn.execute(
+            f"SELECT fill_price, size FROM paper_orders "
+            f"WHERE outcome = 'YES' AND side = 'BUY' AND status = 'FILLED' AND {session_filter} "
+            f"ORDER BY filled_at ASC",
+            params,
+        ).fetchall()
+        yes_sells = self.conn.execute(
+            f"SELECT fill_price, size FROM paper_orders "
+            f"WHERE outcome = 'YES' AND side = 'SELL' AND status = 'FILLED' AND {session_filter} "
+            f"ORDER BY filled_at ASC",
+            params,
+        ).fetchall()
+        no_buys = self.conn.execute(
+            f"SELECT fill_price, size FROM paper_orders "
+            f"WHERE outcome = 'NO' AND side = 'BUY' AND status = 'FILLED' AND {session_filter} "
+            f"ORDER BY filled_at ASC",
+            params,
+        ).fetchall()
+        no_sells = self.conn.execute(
+            f"SELECT fill_price, size FROM paper_orders "
+            f"WHERE outcome = 'NO' AND side = 'SELL' AND status = 'FILLED' AND {session_filter} "
+            f"ORDER BY filled_at ASC",
+            params,
+        ).fetchall()
+
+        # Step 1: Remove SELL fills from BUY queues (FIFO)
+        yes_q: list[list[float]] = [[r["fill_price"], r["size"]] for r in yes_buys]
+        yi = 0
+        for sell in yes_sells:
+            sell_rem = sell["size"]
+            while sell_rem > 0 and yi < len(yes_q):
+                consumed = min(yes_q[yi][1], sell_rem)
+                yes_q[yi][1] -= consumed
+                sell_rem -= consumed
+                if yes_q[yi][1] <= 0:
+                    yi += 1
+
+        no_q: list[list[float]] = [[r["fill_price"], r["size"]] for r in no_buys]
+        ni = 0
+        for sell in no_sells:
+            sell_rem = sell["size"]
+            while sell_rem > 0 and ni < len(no_q):
+                consumed = min(no_q[ni][1], sell_rem)
+                no_q[ni][1] -= consumed
+                sell_rem -= consumed
+                if no_q[ni][1] <= 0:
+                    ni += 1
+
+        # Step 2: Remove YES/NO spread pairs (FIFO) — same logic as _compute_pnl
+        while yi < len(yes_q) and ni < len(no_q):
+            y_size = yes_q[yi][1]
+            n_size = no_q[ni][1]
+            matched = min(y_size, n_size)
+            yes_q[yi][1] -= matched
+            no_q[ni][1] -= matched
+            if yes_q[yi][1] <= 0:
+                yi += 1
+            if no_q[ni][1] <= 0:
+                ni += 1
+
+        # Step 3: Mark remaining unmatched inventory to market
+        current_no_price = 1.0 - current_yes_price
+        unrealized = 0.0
+
+        for price, size in yes_q:
+            if size > 0:
+                unrealized += size * (current_yes_price - price)
+        for price, size in no_q:
+            if size > 0:
+                unrealized += size * (current_no_price - price)
+
+        return unrealized
+
     def _compute_pnl(self, session_filter: str, params: tuple) -> tuple[float, float]:
-        """Compute realized P&L using FIFO pairing of YES/NO fills.
+        """Compute realized P&L from spread farming (YES/NO BUY pairs) and unwind (BUY+SELL).
+
+        Steps:
+        1. Pair same-side BUY/SELL fills (FIFO) for unwind P&L
+        2. Pair remaining YES BUY with NO BUY fills for spread P&L
 
         Returns (realized_pnl, avg_spread_bps).
         """
-        yes_fills = self.conn.execute(
-            f"SELECT price, fill_price, size FROM paper_orders "
-            f"WHERE outcome = 'YES' AND status = 'FILLED' AND {session_filter} "
+        yes_buys = self.conn.execute(
+            f"SELECT fill_price, size FROM paper_orders "
+            f"WHERE outcome = 'YES' AND side = 'BUY' AND status = 'FILLED' AND {session_filter} "
             f"ORDER BY filled_at ASC",
             params,
         ).fetchall()
-        no_fills = self.conn.execute(
-            f"SELECT price, fill_price, size FROM paper_orders "
-            f"WHERE outcome = 'NO' AND status = 'FILLED' AND {session_filter} "
+        yes_sells = self.conn.execute(
+            f"SELECT fill_price, size FROM paper_orders "
+            f"WHERE outcome = 'YES' AND side = 'SELL' AND status = 'FILLED' AND {session_filter} "
             f"ORDER BY filled_at ASC",
             params,
         ).fetchall()
-
-        yes_queue: list[tuple[float, float]] = [(r["fill_price"], r["size"]) for r in yes_fills]
-        no_queue: list[tuple[float, float]] = [(r["fill_price"], r["size"]) for r in no_fills]
+        no_buys = self.conn.execute(
+            f"SELECT fill_price, size FROM paper_orders "
+            f"WHERE outcome = 'NO' AND side = 'BUY' AND status = 'FILLED' AND {session_filter} "
+            f"ORDER BY filled_at ASC",
+            params,
+        ).fetchall()
+        no_sells = self.conn.execute(
+            f"SELECT fill_price, size FROM paper_orders "
+            f"WHERE outcome = 'NO' AND side = 'SELL' AND status = 'FILLED' AND {session_filter} "
+            f"ORDER BY filled_at ASC",
+            params,
+        ).fetchall()
 
         realized_pnl = 0.0
-        spread_bps_list: list[float] = []
-        yi = 0
-        ni = 0
-        yes_remaining = list(yes_queue)
-        no_remaining = list(no_queue)
 
-        while yi < len(yes_remaining) and ni < len(no_remaining):
-            y_price, y_size = yes_remaining[yi]
-            n_price, n_size = no_remaining[ni]
+        # Step 1: Unwind P&L — pair YES BUY with YES SELL (FIFO)
+        yes_buy_q: list[list[float]] = [[r["fill_price"], r["size"]] for r in yes_buys]
+        yi = 0
+        for sell in yes_sells:
+            sell_price = sell["fill_price"]
+            sell_remaining = sell["size"]
+            while sell_remaining > 0 and yi < len(yes_buy_q):
+                buy_price, buy_size = yes_buy_q[yi]
+                matched = min(buy_size, sell_remaining)
+                realized_pnl += (sell_price - buy_price) * matched
+                yes_buy_q[yi][1] -= matched
+                sell_remaining -= matched
+                if yes_buy_q[yi][1] <= 0:
+                    yi += 1
+
+        # Step 1b: Unwind P&L — pair NO BUY with NO SELL (FIFO)
+        no_buy_q: list[list[float]] = [[r["fill_price"], r["size"]] for r in no_buys]
+        ni = 0
+        for sell in no_sells:
+            sell_price = sell["fill_price"]
+            sell_remaining = sell["size"]
+            while sell_remaining > 0 and ni < len(no_buy_q):
+                buy_price, buy_size = no_buy_q[ni]
+                matched = min(buy_size, sell_remaining)
+                realized_pnl += (sell_price - buy_price) * matched
+                no_buy_q[ni][1] -= matched
+                sell_remaining -= matched
+                if no_buy_q[ni][1] <= 0:
+                    ni += 1
+
+        # Step 2: Spread P&L — pair remaining YES BUY with remaining NO BUY fills
+        spread_bps_list: list[float] = []
+        # Continue from where unwind left off (yi, ni already advanced past consumed entries)
+        while yi < len(yes_buy_q) and ni < len(no_buy_q):
+            y_price, y_size = yes_buy_q[yi]
+            n_price, n_size = no_buy_q[ni]
 
             matched = min(y_size, n_size)
-            pnl = (1.0 - y_price - n_price) * matched
-            realized_pnl += pnl
-
             if matched > 0:
+                pnl = (1.0 - y_price - n_price) * matched
+                realized_pnl += pnl
                 spread = (1.0 - y_price - n_price) * 10000
                 spread_bps_list.append(spread)
 
-            yes_remaining[yi] = (y_price, y_size - matched)
-            no_remaining[ni] = (n_price, n_size - matched)
+            yes_buy_q[yi][1] -= matched
+            no_buy_q[ni][1] -= matched
 
-            if yes_remaining[yi][1] <= 0:
+            if yes_buy_q[yi][1] <= 0:
                 yi += 1
-            if no_remaining[ni][1] <= 0:
+            if no_buy_q[ni][1] <= 0:
                 ni += 1
 
         avg_spread_bps = sum(spread_bps_list) / len(spread_bps_list) if spread_bps_list else 0.0
         return realized_pnl, avg_spread_bps
 
-    def generate_report(self, period: str = "session") -> TradingReport:
+    def generate_report(
+        self, period: str = "session", current_yes_price: float = 0.0
+    ) -> TradingReport:
         if period == "session":
             session_filter = "session_id = ?"
             params: tuple = (self.session_id,)
@@ -295,11 +430,15 @@ class PaperTradingTracker:
         max_exposure = exposure_row["max_exposure"] or 0.0
         avg_exposure = exposure_row["avg_exposure"] or 0.0
 
-        # Final inventory from fills
+        # Final inventory from fills (BUY adds, SELL subtracts)
         inv_row = self.conn.execute(
             f"""SELECT
-                COALESCE(SUM(CASE WHEN outcome = 'YES' THEN size ELSE 0 END), 0) as yes_inv,
-                COALESCE(SUM(CASE WHEN outcome = 'NO' THEN size ELSE 0 END), 0) as no_inv
+                COALESCE(SUM(CASE WHEN outcome = 'YES' AND side = 'BUY' THEN size
+                                  WHEN outcome = 'YES' AND side = 'SELL' THEN -size
+                                  ELSE 0 END), 0) as yes_inv,
+                COALESCE(SUM(CASE WHEN outcome = 'NO' AND side = 'BUY' THEN size
+                                  WHEN outcome = 'NO' AND side = 'SELL' THEN -size
+                                  ELSE 0 END), 0) as no_inv
             FROM paper_orders WHERE status = 'FILLED' AND {session_filter}""",
             params,
         ).fetchone()
@@ -307,6 +446,12 @@ class PaperTradingTracker:
         no_inv = inv_row["no_inv"]
         total_inv = yes_inv + no_inv
         skew = abs(yes_inv - no_inv) / total_inv if total_inv > 0 else 0.0
+
+        # Unrealized P&L on unmatched inventory
+        unrealized_pnl = 0.0
+        if current_yes_price > 0:
+            unrealized_pnl = self.compute_unrealized_pnl(current_yes_price, session_filter, params)
+        total_pnl = realized_pnl + unrealized_pnl
 
         # Update session P&L
         if period == "session":
@@ -324,6 +469,8 @@ class PaperTradingTracker:
             total_cancels=total_cancels,
             fill_rate_pct=fill_rate,
             realized_pnl=realized_pnl,
+            unrealized_pnl=unrealized_pnl,
+            total_pnl=total_pnl,
             avg_spread_captured_bps=avg_spread_bps,
             max_exposure_usd=max_exposure,
             avg_exposure_usd=avg_exposure,
@@ -332,9 +479,11 @@ class PaperTradingTracker:
             inventory_skew=skew,
         )
 
-    def print_report(self, period: str = "session") -> str:
-        report = self.generate_report(period)
-        pnl_sign = "+" if report.realized_pnl >= 0 else ""
+    def print_report(self, period: str = "session", current_yes_price: float = 0.0) -> str:
+        report = self.generate_report(period, current_yes_price=current_yes_price)
+        r_sign = "+" if report.realized_pnl >= 0 else ""
+        u_sign = "+" if report.unrealized_pnl >= 0 else ""
+        t_sign = "+" if report.total_pnl >= 0 else ""
         text = f"""
 ============================================================
   PAPER TRADING REPORT ({period.upper()})
@@ -346,7 +495,9 @@ class PaperTradingTracker:
   Total Cancels:       {report.total_cancels:,}
   Fill Rate:         {report.fill_rate_pct:.1f}%
 ------------------------------------------------------------
-  Realized P&L:      {pnl_sign}${report.realized_pnl:.4f}
+  Realized P&L:      {r_sign}${report.realized_pnl:.4f}
+  Unrealized P&L:    {u_sign}${report.unrealized_pnl:.4f}
+  Total P&L:         {t_sign}${report.total_pnl:.4f}
   Avg Spread (bps):  {report.avg_spread_captured_bps:.1f}
 ------------------------------------------------------------
   Max Exposure:      ${report.max_exposure_usd:,.2f}
@@ -358,8 +509,8 @@ class PaperTradingTracker:
         print(text)
         return text
 
-    def log_report(self, period: str = "session"):
-        report = self.generate_report(period)
+    def log_report(self, period: str = "session", current_yes_price: float = 0.0):
+        report = self.generate_report(period, current_yes_price=current_yes_price)
         logger.info(
             "paper_trading_report",
             period=period,
@@ -370,6 +521,8 @@ class PaperTradingTracker:
             total_cancels=report.total_cancels,
             fill_rate_pct=report.fill_rate_pct,
             realized_pnl=report.realized_pnl,
+            unrealized_pnl=report.unrealized_pnl,
+            total_pnl=report.total_pnl,
             avg_spread_captured_bps=report.avg_spread_captured_bps,
             max_exposure_usd=report.max_exposure_usd,
             avg_exposure_usd=report.avg_exposure_usd,

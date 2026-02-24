@@ -63,21 +63,27 @@ class InventoryManager:
     def get_quote_size_yes(self, base_size: float, price: float) -> float:
         if not self.can_quote_yes(base_size):
             max_size = max(0, self.max_exposure_usd - self.inventory.net_exposure_usd)
-            return min(base_size, max_size / price)
-        
+            return min(base_size, max_size / price) if price > 0 else 0.0
+
+        skew = self.inventory.get_skew()
         if self.inventory.net_exposure_usd > self.target_balance:
-            return base_size * 0.5
-        
+            # Reduce more aggressively the higher the skew
+            reduction = max(0.25, 1.0 - skew * 2)
+            return base_size * reduction
+
         return base_size
 
     def get_quote_size_no(self, base_size: float, price: float) -> float:
         if not self.can_quote_no(base_size):
+            no_price = 1.0 - price
             max_size = max(0, abs(self.min_exposure_usd - self.inventory.net_exposure_usd))
-            return min(base_size, max_size / (1.0 - price))
-        
+            return min(base_size, max_size / no_price) if no_price > 0 else 0.0
+
+        skew = self.inventory.get_skew()
         if self.inventory.net_exposure_usd < self.target_balance:
-            return base_size * 0.5
-        
+            reduction = max(0.25, 1.0 - skew * 2)
+            return base_size * reduction
+
         return base_size
 
     def should_rebalance(self, skew_limit: float = 0.3) -> bool:
