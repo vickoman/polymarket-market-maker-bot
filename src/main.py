@@ -298,6 +298,35 @@ class MarketMakerBot:
                 logger.error("fill_simulation_error", error=str(e))
                 await asyncio.sleep(1)
 
+    async def run_paper_redemption_loop(self):
+        """Periodically redeem matched YES/NO pairs in paper trading mode.
+
+        In production, auto-redeem converts YES+NO pairs into $1 each.
+        This loop simulates that behavior so position limits don't
+        permanently block new orders.
+        """
+        while self.running:
+            try:
+                inv = self.inventory_manager.inventory
+                pairs = min(inv.yes_position, inv.no_position)
+                min_redeem = self.settings.default_size
+
+                if pairs >= min_redeem and self.current_orderbook:
+                    price = float(self.current_orderbook.get("best_bid", 0))
+                    if price > 0:
+                        redeemed = self.inventory_manager.redeem_pairs(price)
+                        if redeemed > 0 and self.paper_tracker:
+                            self.paper_tracker.record_redemption(
+                                redeemed,
+                                self.settings.market_id,
+                                self.market_info.get("yes_token_id", ""),
+                                self.market_info.get("no_token_id", ""),
+                            )
+                await asyncio.sleep(60)
+            except Exception as e:
+                logger.error("paper_redemption_error", error=str(e))
+                await asyncio.sleep(60)
+
     async def run_auto_redeem(self):
         while self.running:
             try:
@@ -353,6 +382,7 @@ class MarketMakerBot:
 
         if self.settings.paper_trading:
             self._tasks.append(asyncio.create_task(self.run_fill_simulation_loop()))
+            self._tasks.append(asyncio.create_task(self.run_paper_redemption_loop()))
 
         if self.ws_client.running:
             self._tasks.append(asyncio.create_task(self.ws_client.listen()))

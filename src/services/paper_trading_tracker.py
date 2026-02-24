@@ -170,6 +170,31 @@ class PaperTradingTracker:
             self.conn.commit()
             logger.debug("paper_order_cancelled", order_id=order_id)
 
+    def record_redemption(self, amount: float, market_id: str, yes_token_id: str, no_token_id: str):
+        """Record redemption of matched YES/NO pairs in the database.
+
+        Redeemed pairs are tracked with side='REDEEM' so the inventory query
+        correctly reduces positions. P&L is not affected since spread farming
+        profit is already captured by pairing YES BUY with NO BUY in _compute_pnl.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        yes_id = f"redeem-yes-{uuid.uuid4().hex[:12]}"
+        self.conn.execute(
+            """INSERT INTO paper_orders
+               (id, market_id, token_id, side, outcome, price, size, status, created_at, filled_at, fill_price, session_id)
+               VALUES (?, ?, ?, 'REDEEM', 'YES', 0, ?, 'FILLED', ?, ?, 0, ?)""",
+            (yes_id, market_id, yes_token_id, amount, now, now, self.session_id),
+        )
+        no_id = f"redeem-no-{uuid.uuid4().hex[:12]}"
+        self.conn.execute(
+            """INSERT INTO paper_orders
+               (id, market_id, token_id, side, outcome, price, size, status, created_at, filled_at, fill_price, session_id)
+               VALUES (?, ?, ?, 'REDEEM', 'NO', 0, ?, 'FILLED', ?, ?, 0, ?)""",
+            (no_id, market_id, no_token_id, amount, now, now, self.session_id),
+        )
+        self.conn.commit()
+        logger.info("redemption_recorded", amount=round(amount, 2))
+
     def cancel_all(self, market_id: str) -> int:
         cursor = self.conn.execute(
             "UPDATE paper_orders SET status = 'CANCELLED' "
@@ -430,14 +455,14 @@ class PaperTradingTracker:
         max_exposure = exposure_row["max_exposure"] or 0.0
         avg_exposure = exposure_row["avg_exposure"] or 0.0
 
-        # Final inventory from fills (BUY adds, SELL subtracts)
+        # Final inventory from fills (BUY adds, SELL/REDEEM subtracts)
         inv_row = self.conn.execute(
             f"""SELECT
                 COALESCE(SUM(CASE WHEN outcome = 'YES' AND side = 'BUY' THEN size
-                                  WHEN outcome = 'YES' AND side = 'SELL' THEN -size
+                                  WHEN outcome = 'YES' AND side IN ('SELL', 'REDEEM') THEN -size
                                   ELSE 0 END), 0) as yes_inv,
                 COALESCE(SUM(CASE WHEN outcome = 'NO' AND side = 'BUY' THEN size
-                                  WHEN outcome = 'NO' AND side = 'SELL' THEN -size
+                                  WHEN outcome = 'NO' AND side IN ('SELL', 'REDEEM') THEN -size
                                   ELSE 0 END), 0) as no_inv
             FROM paper_orders WHERE status = 'FILLED' AND {session_filter}""",
             params,

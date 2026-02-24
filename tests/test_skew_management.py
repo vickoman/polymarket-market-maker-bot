@@ -464,3 +464,111 @@ class TestPnlWithSellFills:
 
         report = tracker.generate_report("session", current_yes_price=0.50)
         assert abs(report.yes_inventory_final - 120.0) < 0.01
+
+
+# ============================================================
+# Paper Pair Redemption
+# ============================================================
+
+
+class TestPaperPairRedemption:
+    def test_redeem_pairs_reduces_both_sides(self, inventory_manager):
+        """redeem_pairs reduces both YES and NO positions by the matched amount."""
+        inventory_manager.update_inventory(300.0, 0.0, 0.50)
+        inventory_manager.update_inventory(0.0, 250.0, 0.50)
+
+        redeemed = inventory_manager.redeem_pairs(0.50)
+
+        assert abs(redeemed - 250.0) < 0.01
+        assert abs(inventory_manager.inventory.yes_position - 50.0) < 0.01
+        assert abs(inventory_manager.inventory.no_position - 0.0) < 0.01
+
+    def test_redeem_pairs_returns_zero_when_empty(self, inventory_manager):
+        """redeem_pairs returns 0 when one side has no position."""
+        inventory_manager.update_inventory(300.0, 0.0, 0.50)
+
+        redeemed = inventory_manager.redeem_pairs(0.50)
+        assert redeemed == 0.0
+
+    def test_redeem_pairs_recalculates_exposure(self, inventory_manager):
+        """After redemption, exposure reflects only the remaining inventory."""
+        inventory_manager.update_inventory(300.0, 0.0, 0.50)
+        inventory_manager.update_inventory(0.0, 300.0, 0.50)
+
+        # Before: yes=300, no=300, exposure ~0
+        inventory_manager.redeem_pairs(0.50)
+
+        # After: yes=0, no=0, exposure = 0
+        assert abs(inventory_manager.inventory.net_exposure_usd) < 0.01
+        assert abs(inventory_manager.inventory.total_value_usd) < 0.01
+
+    def test_redeem_frees_position_limits(self, settings, inventory_manager, risk_manager):
+        """After redemption, BUY orders are allowed again under position limits."""
+        settings.max_yes_position = 300.0
+        settings.max_no_position = 300.0
+        inventory_manager.update_inventory(300.0, 0.0, 0.50)
+        inventory_manager.update_inventory(0.0, 300.0, 0.50)
+
+        # Blocked before redemption
+        assert not risk_manager.check_position_limits("BUY", 10.0, "YES")
+        assert not risk_manager.check_position_limits("BUY", 10.0, "NO")
+
+        inventory_manager.redeem_pairs(0.50)
+
+        # Allowed after redemption
+        assert risk_manager.check_position_limits("BUY", 10.0, "YES")
+        assert risk_manager.check_position_limits("BUY", 10.0, "NO")
+
+    def test_record_redemption_reduces_report_inventory(self, tracker):
+        """Redemption records in DB reduce reported inventory."""
+        y1 = tracker.record_order(make_order(price="0.45", size="300"), "YES")
+        n1 = tracker.record_order(make_order(price="0.53", size="300"), "NO")
+        tracker.mark_filled(y1, 0.45)
+        tracker.mark_filled(n1, 0.53)
+
+        # Before redemption
+        r1 = tracker.generate_report("session", current_yes_price=0.50)
+        assert abs(r1.yes_inventory_final - 300.0) < 0.01
+        assert abs(r1.no_inventory_final - 300.0) < 0.01
+
+        # Redeem 300 pairs
+        tracker.record_redemption(300.0, "test-market-123", "yes-token", "no-token")
+
+        # After redemption
+        r2 = tracker.generate_report("session", current_yes_price=0.50)
+        assert abs(r2.yes_inventory_final - 0.0) < 0.01
+        assert abs(r2.no_inventory_final - 0.0) < 0.01
+
+    def test_redemption_does_not_affect_realized_pnl(self, tracker):
+        """Spread P&L is correctly computed regardless of redemptions."""
+        y1 = tracker.record_order(make_order(price="0.45", size="100"), "YES")
+        n1 = tracker.record_order(make_order(price="0.52", size="100"), "NO")
+        tracker.mark_filled(y1, 0.45)
+        tracker.mark_filled(n1, 0.52)
+
+        # P&L before redemption
+        r1 = tracker.generate_report("session", current_yes_price=0.50)
+        pnl_before = r1.realized_pnl
+
+        # Redeem the pair
+        tracker.record_redemption(100.0, "test-market-123", "yes-token", "no-token")
+
+        # P&L after redemption should be the same
+        r2 = tracker.generate_report("session", current_yes_price=0.50)
+        assert abs(r2.realized_pnl - pnl_before) < 0.01
+        # Spread: (1.0 - 0.45 - 0.52) * 100 = 3.0
+        assert abs(r2.realized_pnl - 3.0) < 0.01
+
+    def test_partial_redemption(self, tracker):
+        """Partial redemption leaves excess inventory correctly."""
+        y1 = tracker.record_order(make_order(price="0.45", size="300"), "YES")
+        n1 = tracker.record_order(make_order(price="0.53", size="250"), "NO")
+        tracker.mark_filled(y1, 0.45)
+        tracker.mark_filled(n1, 0.53)
+
+        # Redeem the matched amount (250)
+        tracker.record_redemption(250.0, "test-market-123", "yes-token", "no-token")
+
+        r = tracker.generate_report("session", current_yes_price=0.50)
+        assert abs(r.yes_inventory_final - 50.0) < 0.01
+        assert abs(r.no_inventory_final - 0.0) < 0.01

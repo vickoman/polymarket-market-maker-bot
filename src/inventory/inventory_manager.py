@@ -86,6 +86,36 @@ class InventoryManager:
 
         return base_size
 
+    def redeem_pairs(self, price: float) -> float:
+        """Redeem matched YES/NO pairs, reducing both positions.
+
+        In production, auto-redeem converts YES+NO pairs into $1 each.
+        This simulates that behavior for paper trading to prevent
+        position limits from permanently blocking new orders.
+
+        Returns the number of pairs redeemed.
+        """
+        pairs = min(self.inventory.yes_position, self.inventory.no_position)
+        if pairs <= 0:
+            return 0.0
+
+        self.inventory.yes_position -= pairs
+        self.inventory.no_position -= pairs
+
+        # Recalculate exposure with updated positions
+        yes_value = self.inventory.yes_position * price
+        no_value = self.inventory.no_position * (1.0 - price)
+        self.inventory.net_exposure_usd = yes_value - no_value
+        self.inventory.total_value_usd = yes_value + no_value
+
+        logger.info(
+            "pairs_redeemed",
+            pairs=round(pairs, 2),
+            yes_remaining=round(self.inventory.yes_position, 2),
+            no_remaining=round(self.inventory.no_position, 2),
+        )
+        return pairs
+
     def should_rebalance(self, skew_limit: float = 0.3) -> bool:
         return not self.inventory.is_balanced(skew_limit)
 
