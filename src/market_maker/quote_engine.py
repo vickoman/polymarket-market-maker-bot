@@ -7,6 +7,7 @@ import structlog
 
 from src.config import Settings
 from src.inventory.inventory_manager import InventoryManager
+from src.market_maker.adaptive_spread import AdaptiveSpreadEngine
 
 logger = structlog.get_logger(__name__)
 
@@ -21,9 +22,15 @@ class Quote:
 
 
 class QuoteEngine:
-    def __init__(self, settings: Settings, inventory_manager: InventoryManager):
+    def __init__(
+        self,
+        settings: Settings,
+        inventory_manager: InventoryManager,
+        adaptive_spread: AdaptiveSpreadEngine | None = None,
+    ):
         self.settings = settings
         self.inventory_manager = inventory_manager
+        self.adaptive_spread = adaptive_spread
 
     def calculate_bid_price(self, mid_price: float, spread_bps: int) -> float:
         return mid_price * (1 - spread_bps / 10000)
@@ -44,7 +51,11 @@ class QuoteEngine:
         if mid_price == 0:
             return (None, None)
 
-        spread_bps = self.settings.min_spread_bps
+        if self.adaptive_spread:
+            spread_bps = self.adaptive_spread.get_current_spread()
+            self.adaptive_spread.record_quote()
+        else:
+            spread_bps = self.settings.min_spread_bps
 
         bid_price = self.calculate_bid_price(mid_price, spread_bps)
         ask_price = self.calculate_ask_price(mid_price, spread_bps)

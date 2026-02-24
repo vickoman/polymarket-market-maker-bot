@@ -99,6 +99,26 @@ class Settings(BaseSettings):
         default="paper_trades.db", description="SQLite database path"
     )
 
+    # Adaptive spread
+    adaptive_spread_enabled: bool = Field(
+        default=False, description="Enable adaptive spread based on fill rate"
+    )
+    target_fill_rate_min: float = Field(
+        default=0.15, description="Fill rate below this → tighten spread"
+    )
+    target_fill_rate_max: float = Field(
+        default=0.35, description="Fill rate above this → widen spread"
+    )
+    min_spread_floor_bps: int = Field(
+        default=50, description="Absolute minimum spread in basis points"
+    )
+    max_spread_ceiling_bps: int = Field(
+        default=300, description="Absolute maximum spread in basis points"
+    )
+    spread_adjust_step_bps: int = Field(
+        default=5, description="Spread adjustment step per cycle in basis points"
+    )
+
     # Performance tuning
     quote_refresh_rate_ms: int = Field(
         default=2000, description="Quote refresh rate in milliseconds"

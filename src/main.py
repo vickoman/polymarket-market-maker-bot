@@ -12,6 +12,7 @@ from src.config import Settings, get_settings
 from src.execution.order_executor import OrderExecutor
 from src.inventory.inventory_manager import InventoryManager
 from src.logging_config import configure_logging
+from src.market_maker.adaptive_spread import AdaptiveSpreadEngine
 from src.market_maker.quote_engine import QuoteEngine
 from src.polymarket.order_signer import OrderSigner
 from src.polymarket.rest_client import PolymarketRestClient
@@ -40,7 +41,8 @@ class MarketMakerBot:
             settings.target_inventory_balance,
         )
         self.risk_manager = RiskManager(settings, self.inventory_manager)
-        self.quote_engine = QuoteEngine(settings, self.inventory_manager)
+        self.adaptive_spread = AdaptiveSpreadEngine(settings)
+        self.quote_engine = QuoteEngine(settings, self.inventory_manager, self.adaptive_spread)
 
         # Paper trading setup
         self.paper_tracker: PaperTradingTracker | None = None
@@ -281,6 +283,9 @@ class MarketMakerBot:
             try:
                 if self.paper_book and self.current_orderbook:
                     filled = self.paper_book.check_fills(self.current_orderbook)
+                    if filled:
+                        for _ in filled:
+                            self.adaptive_spread.record_fill()
                     fill_log_counter += 1
                     # Log diagnostics every ~30 seconds
                     if fill_log_counter >= 30:
